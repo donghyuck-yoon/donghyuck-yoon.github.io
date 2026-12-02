@@ -3,7 +3,7 @@ const N=149*253, H=3600000, M=60000, KST=9*H;
 const BASE='https://apihub.kma.go.kr/api/typ01/cgi-bin/url/';
 const ORIGIN='https://donghyuck-yoon.github.io';
 const LEADS=[12,24,48,60];
-const MISS=-32768;
+const MISS=-32768, VERSION='0.5.1-diagnostics';
 function stamp(ms){return new Date(ms+KST).toISOString().slice(0,16).replace(/[-T:]/g,'')}
 function issue(target,lead){const cutoff=target-lead*H;return Math.floor((cutoff+KST-2*H)/(3*H))*3*H+2*H-KST}
 function extended(target,issued){const day=ms=>Math.floor((ms+KST)/(24*H));const hour=Number(stamp(issued).slice(8,10));return day(target)-day(issued)>=(hour>=17?4:3)}
@@ -22,18 +22,20 @@ async function store(env,kind,target,varname,lead){
  const issued=kind==='f'?issue(target,lead):null;
  if(kind==='f'&&extended(target,issued)&&(varname==='PCP'||Number(stamp(target).slice(8,10))%3!==0))return;
  const key=kind==='o'?okey(target,varname):fkey(target,lead,varname);
- if(await env.WEATHER.get(key,'arrayBuffer'))return;
+ if(await env.WEATHER.get(key,'arrayBuffer'))return {result:'cached',kind,varname,target:stamp(target),lead};
  const url=new URL(BASE+(kind==='o'?'nph-dfs_odam_grd':'nph-dfs_shrt_grd'));
  url.searchParams.set('tmfc',stamp(kind==='o'?target:issued).slice(0,kind==='o'?12:10));
  if(kind==='f')url.searchParams.set('tmef',stamp(target).slice(0,10));
  url.searchParams.set('vars',varname);url.searchParams.set('authKey',env.KMA_AUTH_KEY);
- try{const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(20000)});
+ let stage='fetch';
+ try{console.log(JSON.stringify({event:'collect-start',kind,varname,target:stamp(target),lead}));const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(20000)});
  if(!r.ok)throw Error('http-'+r.status);
- const {buf,valid}=pack(await r.text(),varname);
+ stage='read-body';const raw=await r.text();stage='parse-grid';console.log(JSON.stringify({event:'api-response',kind,varname,target:stamp(target),http:r.status,chars:raw.length}));
+ const {buf,valid}=pack(raw,varname);stage='kv-write';
  const received=Date.now();
  await env.WEATHER.put(key,buf,{expirationTtl:3*86400,metadata:{valid,received,delayMinutes:kind==='o'?Math.round((received-target)/M*10)/10:null}});
- console.log(JSON.stringify({kind,varname,target:stamp(target),lead,valid,received,delayMinutes:kind==='o'?(received-target)/M:null}));
- }catch(e){console.log(JSON.stringify({kind,varname,target:stamp(target),lead,error:['grid-count','empty-cell','non-numeric','range','all-missing'].includes(e.message)||/^http-\d+$/.test(e.message)?e.message:'request-or-storage-failed'}))}
+ const result={result:'ok',kind,varname,target:stamp(target),lead,valid,received:iso(received),delayMinutes:kind==='o'?Math.round((received-target)/M*10)/10:null};console.log(JSON.stringify(result));return result;
+ }catch(e){const result={result:'error',kind,varname,target:stamp(target),lead,stage,error:['grid-count','empty-cell','non-numeric','range','all-missing'].includes(e.message)||/^http-\d+$/.test(e.message)?e.message:'request-or-storage-failed'};console.error(JSON.stringify(result));return result}
 }
 async function exists(env,key){return !!(await env.WEATHER.get(key,'arrayBuffer'))}
 async function publish(env,key,target){const old=Number(await env.WEATHER.get(key)||0);if(target>old)await env.WEATHER.put(key,String(target))}
@@ -41,9 +43,11 @@ async function collect(event,env){
  if(!env.KMA_AUTH_KEY||!env.WEATHER){console.log('bindings-missing');return}
  const now=event.scheduledTime, minute=new Date(now+KST).getUTCMinutes(),digit=minute%10;
  if(Date.now()-now>15*M)return;
- const obs=Math.floor(now/(10*M))*10*M, target=Math.floor(now/H)*H;
+ const obs=Math.floor(now/(10*M))*10*M-10*M, target=Math.floor(now/H)*H;
+ // Collect the previous 10-minute observation to allow time for publication.
+ if(digit===0){await env.WEATHER.put('diag/cron',JSON.stringify({time:iso(now),executed:iso(Date.now()),cron:event.cron||null}),{expirationTtl:86400});}
  // One nationwide field per scheduled invocation, repeated once for late arrivals.
- if(digit===1||digit===5)return store(env,'o',obs,'T1H');
+ if(digit===1||digit===5){const result=await store(env,'o',obs,'T1H');if(digit===5&&result)await env.WEATHER.put('diag/observation',JSON.stringify({...result,checked:iso(Date.now())}),{expirationTtl:86400});return;}
  if(digit===2||digit===6)return store(env,'o',obs,'RN1');
  if(digit===7){if(await exists(env,okey(obs,'T1H'))&&await exists(env,okey(obs,'RN1')))await publish(env,'latest-current',obs);return}
  if(minute===20)return store(env,'o',target,'T1H');
@@ -61,7 +65,7 @@ function json(body,status=200){return new Response(JSON.stringify(body),{status,
 async function handle(request,env,ctx){
  const u=new URL(request.url);if(request.method!=='GET')return json({error:'method'},405);
  if(!env.WEATHER)return json({error:'storage-not-configured'},503);
- if(u.pathname==='/'||u.pathname==='/status'){const [current,verification]=await Promise.all(['latest-current','latest-verify'].map(k=>env.WEATHER.get(k)));return json({service:'kma-watch',current:iso(Number(current)),verification:iso(Number(verification)),mode:'pilot'})}
+ if(u.pathname==='/'||u.pathname==='/status'){const [current,verification,lastCron,lastObservation]=await Promise.all(['latest-current','latest-verify','diag/cron','diag/observation'].map(k=>env.WEATHER.get(k)));const body={service:'kma-watch',current:iso(Number(current)),verification:iso(Number(verification)),mode:'pilot',version:VERSION,authConfigured:!!env.KMA_AUTH_KEY,lastCron:lastCron?JSON.parse(lastCron):null,lastObservation:lastObservation?JSON.parse(lastObservation):null};const response=json(body);response.headers.set('Cache-Control','no-store');return response;}
  if(u.pathname!=='/grid')return json({error:'not-found'},404);
  const x=Number(u.searchParams.get('x')),y=Number(u.searchParams.get('y'));
  if(!Number.isInteger(x)||!Number.isInteger(y)||x<1||x>149||y<1||y>253)return json({error:'invalid-grid'},400);
@@ -75,4 +79,4 @@ async function handle(request,env,ctx){
  return {lead,actualHours:(t-issued)/H,issue:iso(issued),temperature:ext&&Number(stamp(t).slice(8,10))%3!==0?null:await val(fkey(t,lead,'TMP')),rain:ext?null:await val(fkey(t,lead,'PCP')),rainMode:ext?'qualitative-not-scored':'quantitative'};}))}:null;
  const response=json({x,y,current,verification,source:'KMA API Hub',retrievedAt:new Date().toISOString()});ctx.waitUntil(cache.put(cacheKey,response.clone()).catch(()=>{}));return response;
 }
-export default {scheduled(event,env,ctx){ctx.waitUntil(collect(event,env))},async fetch(request,env,ctx){try{return await handle(request,env,ctx)}catch{return json({error:'temporarily-unavailable'},503)}}};
+export default {async scheduled(event,env,ctx){console.log(JSON.stringify({event:'cron-start',time:iso(event.scheduledTime),cron:event.cron,version:VERSION,authConfigured:!!env.KMA_AUTH_KEY,kvConfigured:!!env.WEATHER}));try{await collect(event,env)}catch(e){console.error(JSON.stringify({event:'cron-failed',error:'collection-or-storage-failed'}));throw new Error('collection-or-storage-failed')}},async fetch(request,env,ctx){try{return await handle(request,env,ctx)}catch{return json({error:'temporarily-unavailable'},503)}}};
