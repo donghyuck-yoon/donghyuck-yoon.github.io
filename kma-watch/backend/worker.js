@@ -46,7 +46,9 @@ async function collect(event,env){
  if(digit===1||digit===5)return store(env,'o',obs,'T1H');
  if(digit===2||digit===6)return store(env,'o',obs,'RN1');
  if(digit===7){if(await exists(env,okey(obs,'T1H'))&&await exists(env,okey(obs,'RN1')))await publish(env,'latest-current',obs);return}
- const primary=[3,4,8,9,10,13,14,18], retry=[23,24,28,29,30,33,34,38];
+ if(minute===20)return store(env,'o',target,'T1H');
+ if(minute===23)return store(env,'o',target,'RN1');
+ const primary=[3,4,8,9,10,13,14,18], retry=[24,28,29,30,33,34,38,40];
  const i=primary.includes(minute)?primary.indexOf(minute):retry.indexOf(minute);
  if(i>=0)return store(env,'f',target,i%2?'PCP':'TMP',LEADS[Math.floor(i/2)]);
  if([19,39,49,59].includes(minute)){
@@ -65,7 +67,7 @@ async function handle(request,env,ctx){
  if(!Number.isInteger(x)||!Number.isInteger(y)||x<1||x>149||y<1||y>253)return json({error:'invalid-grid'},400);
  const cacheKey=new Request(u.origin+'/grid?x='+x+'&y='+y),cache=caches.default;
  const cached=await cache.match(cacheKey);if(cached)return cached;
- const [c,t]=await Promise.all(['latest-current','latest-verify'].map(k=>env.WEATHER.get(k))).then(a=>a.map(Number));
+ const [c,t]=await Promise.all(['latest-current','latest-verify'].map(k=>env.WEATHER.get(k))).then(a=>a.map(Number).map(v=>Date.now()-v<3*86400000?v:0));
  if(!c&&!t)return json({error:'collecting'},503);
  const idx=(y-1)*149+x-1, val=k=>value(env,k,idx);
  const current=c?{time:iso(c),temperature:await val(okey(c,'T1H')),rain:await val(okey(c,'RN1'))}:null;
