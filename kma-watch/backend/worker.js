@@ -3,7 +3,7 @@ const N=149*253, H=3600000, M=60000, KST=9*H;
 const BASE='https://apihub.kma.go.kr/api/typ01/cgi-bin/url/';
 const ORIGIN='https://donghyuck-yoon.github.io';
 const LEADS=[12,24,48,60];
-const MISS=-32768, VERSION='0.5.1-diagnostics';
+const MISS=-32768, VERSION='0.5.3-fetch-fix';
 function stamp(ms){return new Date(ms+KST).toISOString().slice(0,16).replace(/[-T:]/g,'')}
 function issue(target,lead){const cutoff=target-lead*H;return Math.floor((cutoff+KST-2*H)/(3*H))*3*H+2*H-KST}
 function extended(target,issued){const day=ms=>Math.floor((ms+KST)/(24*H));const hour=Number(stamp(issued).slice(8,10));return day(target)-day(issued)>=(hour>=17?4:3)}
@@ -18,6 +18,7 @@ function pack(raw,varname){
  let v=MISS;if(x!==-99&&x!==-999){if(rain?(x<0||x>327.67):(x<-80||x>65))throw Error('range');v=Math.round(x*100);valid++}dv.setInt16(2*i,v,true)}
  if(!valid)throw Error('all-missing');return {buf,valid};
 }
+function classifyError(e){const m=String(e?.message||'').toLowerCase();if(e?.name==='TimeoutError'||e?.name==='AbortError'||m.includes('timeout'))return 'timeout';if(m.includes('redirect'))return 'redirect-option-or-response';if(m.includes('ssl')||m.includes('tls')||m.includes('certificate'))return 'tls-error';if(m.includes('dns'))return 'dns-error';if(m.includes('connection')||m.includes('network'))return 'network-error';if(m.includes('quota')||m.includes('limit'))return 'limit-error';return e?.name==='TypeError'?'fetch-type-error':'request-or-storage-failed'}
 async function store(env,kind,target,varname,lead){
  const issued=kind==='f'?issue(target,lead):null;
  if(kind==='f'&&extended(target,issued)&&(varname==='PCP'||Number(stamp(target).slice(8,10))%3!==0))return;
@@ -28,14 +29,15 @@ async function store(env,kind,target,varname,lead){
  if(kind==='f')url.searchParams.set('tmef',stamp(target).slice(0,10));
  url.searchParams.set('vars',varname);url.searchParams.set('authKey',env.KMA_AUTH_KEY);
  let stage='fetch';
- try{console.log(JSON.stringify({event:'collect-start',kind,varname,target:stamp(target),lead}));const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(20000)});
+ try{console.log(JSON.stringify({event:'collect-start',kind,varname,target:stamp(target),lead}));const r=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(20000)});
+ if(r.status>=300&&r.status<400)throw Error('redirect-'+r.status);
  if(!r.ok)throw Error('http-'+r.status);
  stage='read-body';const raw=await r.text();stage='parse-grid';console.log(JSON.stringify({event:'api-response',kind,varname,target:stamp(target),http:r.status,chars:raw.length}));
  const {buf,valid}=pack(raw,varname);stage='kv-write';
  const received=Date.now();
  await env.WEATHER.put(key,buf,{expirationTtl:3*86400,metadata:{valid,received,delayMinutes:kind==='o'?Math.round((received-target)/M*10)/10:null}});
  const result={result:'ok',kind,varname,target:stamp(target),lead,valid,received:iso(received),delayMinutes:kind==='o'?Math.round((received-target)/M*10)/10:null};console.log(JSON.stringify(result));return result;
- }catch(e){const result={result:'error',kind,varname,target:stamp(target),lead,stage,error:['grid-count','empty-cell','non-numeric','range','all-missing'].includes(e.message)||/^http-\d+$/.test(e.message)?e.message:'request-or-storage-failed'};console.error(JSON.stringify(result));return result}
+ }catch(e){const result={result:'error',kind,varname,target:stamp(target),lead,stage,error:['grid-count','empty-cell','non-numeric','range','all-missing'].includes(e.message)||/^(http|redirect)-\d+$/.test(e.message)?e.message:classifyError(e)};console.error(JSON.stringify(result));return result}
 }
 async function exists(env,key){return !!(await env.WEATHER.get(key,'arrayBuffer'))}
 async function publish(env,key,target){const old=Number(await env.WEATHER.get(key)||0);if(target>old)await env.WEATHER.put(key,String(target))}
