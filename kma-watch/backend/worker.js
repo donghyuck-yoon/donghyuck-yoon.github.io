@@ -1,9 +1,10 @@
 // KMA Watch collector pilot. No credentials in source. Cloudflare Worker module.
 const N=149*253, H=3600000, M=60000, KST=9*H;
 const BASE='https://apihub.kma.go.kr/api/typ01/cgi-bin/url/';
-const ORIGIN='https://donghyuck-yoon.github.io';
+// Exact production origins during the site migration.
+const ORIGINS=new Set(['https://donghyuck-yoon.github.io','https://kma-watch.pages.dev']);
 const LEADS=[12,24,48,60];
-const MISS=-32768, VERSION='0.5.3-fetch-fix';
+const MISS=-32768, VERSION='0.5.4-pages';
 function stamp(ms){return new Date(ms+KST).toISOString().slice(0,16).replace(/[-T:]/g,'')}
 function issue(target,lead){const cutoff=target-lead*H;return Math.floor((cutoff+KST-2*H)/(3*H))*3*H+2*H-KST}
 function extended(target,issued){const day=ms=>Math.floor((ms+KST)/(24*H));const hour=Number(stamp(issued).slice(8,10));return day(target)-day(issued)>=(hour>=17?4:3)}
@@ -63,7 +64,8 @@ async function collect(event,env){
 }
 async function value(env,key,index){const buf=await env.WEATHER.get(key,'arrayBuffer');if(!buf||buf.byteLength!==N*2)return null;const n=new DataView(buf).getInt16(index*2,true);return n===MISS?null:n/100}
 function iso(ms){return ms?new Date(ms+KST).toISOString().slice(0,19)+'+09:00':null}
-function json(body,status=200){return new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json; charset=utf-8','Access-Control-Allow-Origin':ORIGIN,'Cache-Control':status===200?'public, max-age=30':'no-store','X-Content-Type-Options':'nosniff'}})}
+function json(body,status=200){return new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':status===200?'public, max-age=30':'no-store','X-Content-Type-Options':'nosniff'}})}
+function cors(response,request){const headers=new Headers(response.headers);headers.delete('Access-Control-Allow-Origin');headers.set('Vary','Origin');const origin=request.headers.get('Origin');if(ORIGINS.has(origin))headers.set('Access-Control-Allow-Origin',origin);return new Response(response.body,{status:response.status,headers});}
 async function handle(request,env,ctx){
  const u=new URL(request.url);if(request.method!=='GET')return json({error:'method'},405);
  if(!env.WEATHER)return json({error:'storage-not-configured'},503);
@@ -81,4 +83,4 @@ async function handle(request,env,ctx){
  return {lead,actualHours:(t-issued)/H,issue:iso(issued),temperature:ext&&Number(stamp(t).slice(8,10))%3!==0?null:await val(fkey(t,lead,'TMP')),rain:ext?null:await val(fkey(t,lead,'PCP')),rainMode:ext?'qualitative-not-scored':'quantitative'};}))}:null;
  const response=json({x,y,current,verification,source:'KMA API Hub',retrievedAt:new Date().toISOString()});ctx.waitUntil(cache.put(cacheKey,response.clone()).catch(()=>{}));return response;
 }
-export default {async scheduled(event,env,ctx){console.log(JSON.stringify({event:'cron-start',time:iso(event.scheduledTime),cron:event.cron,version:VERSION,authConfigured:!!env.KMA_AUTH_KEY,kvConfigured:!!env.WEATHER}));try{await collect(event,env)}catch(e){console.error(JSON.stringify({event:'cron-failed',error:'collection-or-storage-failed'}));throw new Error('collection-or-storage-failed')}},async fetch(request,env,ctx){try{return await handle(request,env,ctx)}catch{return json({error:'temporarily-unavailable'},503)}}};
+export default {async scheduled(event,env,ctx){console.log(JSON.stringify({event:'cron-start',time:iso(event.scheduledTime),cron:event.cron,version:VERSION,authConfigured:!!env.KMA_AUTH_KEY,kvConfigured:!!env.WEATHER}));try{await collect(event,env)}catch(e){console.error(JSON.stringify({event:'cron-failed',error:'collection-or-storage-failed'}));throw new Error('collection-or-storage-failed')}},async fetch(request,env,ctx){try{return cors(await handle(request,env,ctx),request)}catch{return cors(json({error:'temporarily-unavailable'},503),request)}}};
