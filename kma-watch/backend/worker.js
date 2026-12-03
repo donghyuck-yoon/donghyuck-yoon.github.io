@@ -4,7 +4,7 @@ const BASE='https://apihub.kma.go.kr/api/typ01/cgi-bin/url/';
 // Exact production origins during the site migration.
 const ORIGINS=new Set(['https://hellokma.weather-check.workers.dev','https://donghyuck-yoon.github.io']);
 const LEADS=[12,24,48,60];
-const MISS=-32768, VERSION='0.5.9-resilient-verification';
+const MISS=-32768, VERSION='0.6.0-hourly';
 function stamp(ms){return new Date(ms+KST).toISOString().slice(0,16).replace(/[-T:]/g,'')}
 function issue(target,lead){const cutoff=target-lead*H;return Math.floor((cutoff+KST-2*H)/(3*H))*3*H+2*H-KST}
 function extended(target,issued){const day=ms=>Math.floor((ms+KST)/(24*H));const hour=Number(stamp(issued).slice(8,10));return day(target)-day(issued)>=(hour>=17?4:3)}
@@ -50,15 +50,13 @@ async function collect(event,env){
  if(!env.KMA_AUTH_KEY||!env.WEATHER){console.log('bindings-missing');return}
  const now=event.scheduledTime, minute=new Date(now+KST).getUTCMinutes(),digit=minute%10;
  if(Date.now()-now>15*M)return;
- const obs=Math.floor(now/(10*M))*10*M-10*M, target=Math.floor(now/H)*H;
- // Collect the previous 10-minute observation to allow time for publication.
+ const target=Math.floor(now/H)*H;
+ // Collect only hourly observations, aligned with forecast valid time.
  if(digit===0){await env.WEATHER.put('diag/cron',JSON.stringify({time:iso(now),executed:iso(Date.now()),cron:event.cron||null}),{expirationTtl:86400});}
- // One nationwide field per scheduled invocation, repeated once for late arrivals.
- if(digit===1||digit===5){const result=await store(env,'o',obs,'T1H');if(digit===5&&result)await env.WEATHER.put('diag/observation',JSON.stringify({...result,checked:iso(Date.now())}),{expirationTtl:86400});return;}
- if(digit===2||digit===6)return store(env,'o',obs,'RN1');
- if(digit===7){if(await exists(env,okey(obs,'T1H'))&&await exists(env,okey(obs,'RN1')))await publish(env,'latest-current',obs);return}
- if(minute===20)return store(env,'o',target,'T1H');
- if(minute===23)return store(env,'o',target,'RN1');
+ // Hourly observations typically arrive 10–20 minutes after valid time.
+ if([11,15,21,35,45].includes(minute)){const result=await store(env,'o',target,'T1H');if(result)await env.WEATHER.put('diag/observation',JSON.stringify({...result,checked:iso(Date.now())}),{expirationTtl:86400});return;}
+ if([12,16,22,36,46].includes(minute))return store(env,'o',target,'RN1');
+ if([17,27,37,47,57].includes(minute)){if(await exists(env,okey(target,'T1H'))&&await exists(env,okey(target,'RN1')))await publish(env,'latest-current',target);return}
  // Late retries prioritize missing fields that complete a verification pair, rotating leads.
  const late=[43,44,53,54];if(late.includes(minute))return retryMissing(env,target,late.indexOf(minute));
  // Recover delayed fields from the preceding hour without touching observation slots.
@@ -94,12 +92,13 @@ async function handle(request,env,ctx){
  if(u.pathname!=='/grid')return json({error:'not-found'},404);
  const x=Number(u.searchParams.get('x')),y=Number(u.searchParams.get('y'));
  if(!Number.isInteger(x)||!Number.isInteger(y)||x<1||x>149||y<1||y>253)return json({error:'invalid-grid'},400);
- const cacheKey=new Request(u.origin+'/grid?x='+x+'&y='+y),cache=caches.default;
+ const cacheKey=new Request(u.origin+'/grid?v=060&x='+x+'&y='+y),cache=caches.default;
  const cached=await cache.match(cacheKey);if(cached)return cached;
  const [c,t]=await Promise.all(['latest-current','latest-verify'].map(k=>env.WEATHER.get(k))).then(a=>a.map(Number).map(v=>Date.now()-v<3*86400000?v:0));
  if(!c&&!t)return json({error:'collecting'},503);
  const idx=(y-1)*149+x-1, val=k=>value(env,k,idx);
- const current=c?{time:iso(c),temperature:await val(okey(c,'T1H')),rain:await val(okey(c,'RN1'))}:null;
+ const aligned=t||Math.floor(c/H)*H;
+ const current=aligned?{time:iso(aligned),temperature:await val(okey(aligned,'T1H')),rain:await val(okey(aligned,'RN1'))}:null;
  const verification=t?{time:iso(t),temperature:await val(okey(t,'T1H')),rain:await val(okey(t,'RN1')),forecasts:await Promise.all(LEADS.map(async lead=>{const issued=issue(t,lead),ext=extended(t,issued);
  return {lead,actualHours:(t-issued)/H,issue:iso(issued),temperature:ext&&Number(stamp(t).slice(8,10))%3!==0?null:await val(fkey(t,lead,'TMP')),rain:ext?null:await val(fkey(t,lead,'PCP')),rainMode:ext?'qualitative-not-scored':'quantitative'};}))}:null;
  const response=json({x,y,current,verification,source:'KMA API Hub',retrievedAt:new Date().toISOString()});ctx.waitUntil(cache.put(cacheKey,response.clone()).catch(()=>{}));return response;
