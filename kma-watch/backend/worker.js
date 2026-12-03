@@ -4,7 +4,7 @@ const BASE='https://apihub.kma.go.kr/api/typ01/cgi-bin/url/';
 // Exact production origins during the site migration.
 const ORIGINS=new Set(['https://hellokma.weather-check.workers.dev','https://donghyuck-yoon.github.io']);
 const LEADS=[12,24,48,60];
-const MISS=-32768, VERSION='0.5.6-hellokma';
+const MISS=-32768, VERSION='0.5.7-forecast-retry';
 function stamp(ms){return new Date(ms+KST).toISOString().slice(0,16).replace(/[-T:]/g,'')}
 function issue(target,lead){const cutoff=target-lead*H;return Math.floor((cutoff+KST-2*H)/(3*H))*3*H+2*H-KST}
 function extended(target,issued){const day=ms=>Math.floor((ms+KST)/(24*H));const hour=Number(stamp(issued).slice(8,10));return day(target)-day(issued)>=(hour>=17?4:3)}
@@ -30,7 +30,7 @@ async function store(env,kind,target,varname,lead){
  if(kind==='f')url.searchParams.set('tmef',stamp(target).slice(0,10));
  url.searchParams.set('vars',varname);url.searchParams.set('authKey',env.KMA_AUTH_KEY);
  let stage='fetch';
- try{console.log(JSON.stringify({event:'collect-start',kind,varname,target:stamp(target),lead}));const r=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(20000)});
+ try{console.log(JSON.stringify({event:'collect-start',kind,varname,target:stamp(target),lead}));const r=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(kind==='f'?45000:20000)});
  if(r.status>=300&&r.status<400)throw Error('redirect-'+r.status);
  if(!r.ok)throw Error('http-'+r.status);
  stage='read-body';const raw=await r.text();stage='parse-grid';console.log(JSON.stringify({event:'api-response',kind,varname,target:stamp(target),http:r.status,chars:raw.length}));
@@ -55,6 +55,8 @@ async function collect(event,env){
  if(digit===7){if(await exists(env,okey(obs,'T1H'))&&await exists(env,okey(obs,'RN1')))await publish(env,'latest-current',obs);return}
  if(minute===20)return store(env,'o',target,'T1H');
  if(minute===23)return store(env,'o',target,'RN1');
+ // Give the primary verification pair two extra late retries. Existing KV fields are skipped.
+ if([43,44,53,54].includes(minute))return store(env,'f',target,minute%10===3?'TMP':'PCP',12);
  const primary=[3,4,8,9,10,13,14,18], retry=[24,28,29,30,33,34,38,40];
  const i=primary.includes(minute)?primary.indexOf(minute):retry.indexOf(minute);
  if(i>=0)return store(env,'f',target,i%2?'PCP':'TMP',LEADS[Math.floor(i/2)]);
@@ -66,10 +68,15 @@ async function value(env,key,index){const buf=await env.WEATHER.get(key,'arrayBu
 function iso(ms){return ms?new Date(ms+KST).toISOString().slice(0,19)+'+09:00':null}
 function json(body,status=200){return new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':status===200?'public, max-age=30':'no-store','X-Content-Type-Options':'nosniff'}})}
 function cors(response,request){const headers=new Headers(response.headers);headers.delete('Access-Control-Allow-Origin');headers.set('Vary','Origin');const origin=request.headers.get('Origin');if(ORIGINS.has(origin))headers.set('Access-Control-Allow-Origin',origin);return new Response(response.body,{status:response.status,headers});}
+async function verificationInputs(env,target){
+ const check=async(key)=>{const {value,metadata}=await env.WEATHER.getWithMetadata(key,{type:'arrayBuffer'});return value&&value.byteLength===N*2?{state:'ready',valid:metadata?.valid??null,received:metadata?.received?iso(metadata.received):null}:{state:'missing'}};
+ const [temperature,rain,forecasts]=await Promise.all([check(okey(target,'T1H')),check(okey(target,'RN1')),Promise.all(LEADS.map(async lead=>{const issued=issue(target,lead),ext=extended(target,issued);const [temperature,rain]=await Promise.all([ext&&Number(stamp(target).slice(8,10))%3!==0?{state:'not-provided'}:check(fkey(target,lead,'TMP')),ext?{state:'not-provided'}:check(fkey(target,lead,'PCP'))]);return {lead,issue:iso(issued),temperature,rain}}))]);
+ return {target:iso(target),temperature,rain,forecasts};
+}
 async function handle(request,env,ctx){
  const u=new URL(request.url);if(request.method!=='GET')return json({error:'method'},405);
  if(!env.WEATHER)return json({error:'storage-not-configured'},503);
- if(u.pathname==='/'||u.pathname==='/status'){const [current,verification,lastCron,lastObservation]=await Promise.all(['latest-current','latest-verify','diag/cron','diag/observation'].map(k=>env.WEATHER.get(k)));const body={service:'kma-watch',current:iso(Number(current)),verification:iso(Number(verification)),mode:'pilot',version:VERSION,authConfigured:!!env.KMA_AUTH_KEY,lastCron:lastCron?JSON.parse(lastCron):null,lastObservation:lastObservation?JSON.parse(lastObservation):null};const response=json(body);response.headers.set('Cache-Control','no-store');return response;}
+ if(u.pathname==='/'||u.pathname==='/status'){const [current,verification,lastCron,lastObservation]=await Promise.all(['latest-current','latest-verify','diag/cron','diag/observation'].map(k=>env.WEATHER.get(k)));const body={service:'kma-watch',current:iso(Number(current)),verification:iso(Number(verification)),mode:'pilot',version:VERSION,authConfigured:!!env.KMA_AUTH_KEY,lastCron:lastCron?JSON.parse(lastCron):null,lastObservation:lastObservation?JSON.parse(lastObservation):null,verificationInputs:await verificationInputs(env,Math.floor(Date.now()/H)*H)};const response=json(body);response.headers.set('Cache-Control','no-store');return response;}
  if(u.pathname!=='/grid')return json({error:'not-found'},404);
  const x=Number(u.searchParams.get('x')),y=Number(u.searchParams.get('y'));
  if(!Number.isInteger(x)||!Number.isInteger(y)||x<1||x>149||y<1||y>253)return json({error:'invalid-grid'},400);
