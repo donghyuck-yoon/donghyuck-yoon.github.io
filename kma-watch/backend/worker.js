@@ -2,9 +2,9 @@
 const N=149*253, H=3600000, M=60000, KST=9*H;
 const BASE='https://apihub.kma.go.kr/api/typ01/cgi-bin/url/';
 // Exact production origins during the site migration.
-const ORIGINS=new Set(['https://steep-cell-0f48.weather-check.workers.dev','https://watch.weather-check.workers.dev','https://donghyuck-yoon.github.io']);
+const ORIGINS=new Set(['https://hellokma.weather-check.workers.dev','https://donghyuck-yoon.github.io']);
 const LEADS=[12,24,48,60];
-const MISS=-32768, VERSION='0.5.5-workers';
+const MISS=-32768, VERSION='0.5.6-hellokma';
 function stamp(ms){return new Date(ms+KST).toISOString().slice(0,16).replace(/[-T:]/g,'')}
 function issue(target,lead){const cutoff=target-lead*H;return Math.floor((cutoff+KST-2*H)/(3*H))*3*H+2*H-KST}
 function extended(target,issued){const day=ms=>Math.floor((ms+KST)/(24*H));const hour=Number(stamp(issued).slice(8,10));return day(target)-day(issued)>=(hour>=17?4:3)}
